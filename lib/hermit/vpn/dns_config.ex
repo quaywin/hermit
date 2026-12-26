@@ -336,16 +336,13 @@ defmodule Hermit.Vpn.DnsConfig do
   Broadcasts DNS configuration updates to all endpoints and global subscribers.
   """
   def broadcast_global_update(updated) do
-    import Ecto.Query
-
     if :erlang.whereis(Hermit.PubSub) != :undefined do
-      all_ids = Hermit.Repo.all(from(d in __MODULE__, select: d.id))
-
-      Enum.each(all_ids, fn id ->
+      Hermit.Repo.all(__MODULE__)
+      |> Enum.each(fn profile ->
         Phoenix.PubSub.broadcast(
           Hermit.PubSub,
-          "dns_config_profile:#{id}",
-          {:dns_config_updated, updated}
+          "dns_config_profile:#{profile.id}",
+          {:dns_config_updated, profile}
         )
       end)
 

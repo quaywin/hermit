@@ -1,5 +1,5 @@
 defmodule Hermit.Vpn.DnsConfigTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
   alias Hermit.Vpn.DnsConfig
 
   test "validates services map and custom rules with route_tunnel" do
@@ -57,6 +57,47 @@ defmodule Hermit.Vpn.DnsConfigTest do
            })
 
     refute DnsConfig.rule_enabled?(%{domain: "a.com", action: "block", enabled: false})
+  end
+
+  test "update_global_rules/1 broadcasts each profile's own config without overwriting upstream_dns" do
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Hermit.Repo)
+
+    p1 =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Default DNS Profile",
+        upstream_dns: "1.1.1.3, 1.0.0.3",
+        custom_rules: []
+      })
+      |> Hermit.Repo.insert!()
+
+    p2 =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Secondary DNS Profile",
+        upstream_dns: "76.76.2.4, 76.76.10.4",
+        custom_rules: []
+      })
+      |> Hermit.Repo.insert!()
+
+    Phoenix.PubSub.subscribe(Hermit.PubSub, "dns_config_profile:#{p1.id}")
+    Phoenix.PubSub.subscribe(Hermit.PubSub, "dns_config_profile:#{p2.id}")
+
+    rules = [%{"domain" => "youtube.com", "action" => "bypass", "value" => nil}]
+    assert {:ok, _updated} = DnsConfig.update_global_rules(rules)
+
+    p1_id = p1.id
+    p2_id = p2.id
+
+    assert_receive {:dns_config_updated,
+                    %DnsConfig{id: ^p1_id, upstream_dns: "1.1.1.3, 1.0.0.3", custom_rules: ^rules}}
+
+    assert_receive {:dns_config_updated,
+                    %DnsConfig{
+                      id: ^p2_id,
+                      upstream_dns: "76.76.2.4, 76.76.10.4",
+                      custom_rules: ^rules
+                    }}
   end
 
   defp errors_on(changeset) do

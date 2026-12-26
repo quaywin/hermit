@@ -655,4 +655,15 @@ defmodule Hermit.Vpn.DnsWorkerTailscaleApiTest do
       assert DnsWorker.format_dns_sync_error(%RuntimeError{message: "timeout"}) == "timeout"
     end
   end
+
+  describe "recovery_backoff_ms/1" do
+    test "backs off exponentially from 5s and caps at 60s" do
+      assert DnsWorker.recovery_backoff_ms(0) == 5_000
+      assert DnsWorker.recovery_backoff_ms(1) == 10_000
+      assert DnsWorker.recovery_backoff_ms(2) == 20_000
+      assert DnsWorker.recovery_backoff_ms(3) == 40_000
+      assert DnsWorker.recovery_backoff_ms(4) == 60_000
+      assert DnsWorker.recovery_backoff_ms(10) == 60_000
+    end
+  end
 end

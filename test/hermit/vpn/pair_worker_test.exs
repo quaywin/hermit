@@ -1037,6 +1037,53 @@ defmodule Hermit.Vpn.PairWorkerTest do
     refute MapSet.member?(Hermit.Vpn.Outbound.WarpBridge.active_pairs(), "test_pair_warp_us")
   end
 
+  test "recovery_backoff_ms/1 backs off exponentially from 5s and caps at 60s" do
+    assert PairWorker.recovery_backoff_ms(0) == 5_000
+    assert PairWorker.recovery_backoff_ms(1) == 10_000
+    assert PairWorker.recovery_backoff_ms(2) == 20_000
+    assert PairWorker.recovery_backoff_ms(3) == 40_000
+    assert PairWorker.recovery_backoff_ms(4) == 60_000
+    assert PairWorker.recovery_backoff_ms(9) == 60_000
+  end
+
+  test "PairMetrics.should_poll_inbound?/1 throttles offline inbound polls to 30s and healthy polls to 300s" do
+    alias Hermit.Vpn.PairMetrics
+    now = System.system_time(:second)
+
+    offline_recent = %{
+      inbound_module: Hermit.Vpn.Inbound.Tailscale,
+      metrics: %{ts_ips: [], ts_backend_state: "Offline", inbound_fetched_at: now - 10}
+    }
+
+    offline_due = %{
+      inbound_module: Hermit.Vpn.Inbound.Tailscale,
+      metrics: %{ts_ips: [], ts_backend_state: "Offline", inbound_fetched_at: now - 31}
+    }
+
+    healthy_recent = %{
+      inbound_module: Hermit.Vpn.Inbound.Tailscale,
+      metrics: %{
+        ts_ips: ["100.64.0.1"],
+        ts_backend_state: "Running",
+        inbound_fetched_at: now - 60
+      }
+    }
+
+    healthy_due = %{
+      inbound_module: Hermit.Vpn.Inbound.Tailscale,
+      metrics: %{
+        ts_ips: ["100.64.0.1"],
+        ts_backend_state: "Running",
+        inbound_fetched_at: now - 301
+      }
+    }
+
+    refute PairMetrics.should_poll_inbound?(offline_recent)
+    assert PairMetrics.should_poll_inbound?(offline_due)
+    refute PairMetrics.should_poll_inbound?(healthy_recent)
+    assert PairMetrics.should_poll_inbound?(healthy_due)
+  end
+
   defp wait_until_status(pid, target_status, attempts \\ 300)
 
   defp wait_until_status(_pid, target_status, 0) do

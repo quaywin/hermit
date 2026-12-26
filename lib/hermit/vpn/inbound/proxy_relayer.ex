@@ -287,6 +287,8 @@ defmodule Hermit.Vpn.Inbound.Proxy.Relayer do
     if :ets.info(:dns_proxy_cache) != :undefined do
       :ets.delete(:dns_proxy_cache, {:ports, state.pair_id})
       :ets.delete(:dns_proxy_cache, {:direct_targets, state.pair_id})
+      :ets.delete(:dns_proxy_cache, {:client, state.ns_ip, state.http_port})
+      :ets.delete(:dns_proxy_cache, {:client, "127.0.0.1", state.actual_http_port})
     end
 
     :ok

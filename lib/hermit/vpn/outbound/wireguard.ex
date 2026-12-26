@@ -412,15 +412,25 @@ defmodule Hermit.Vpn.Outbound.WireGuard do
 
   defp get_wg_listen_port(wg_name) do
     cache_key = {:wg_listen_port, wg_name}
+    now = System.monotonic_time(:second)
 
     case Process.get(cache_key) do
-      nil ->
-        port = fetch_wg_listen_port(wg_name)
-        if port, do: Process.put(cache_key, port)
+      port when is_integer(port) ->
         port
 
-      port ->
-        port
+      {:missing, checked_at} when now - checked_at < 60 ->
+        nil
+
+      _ ->
+        case fetch_wg_listen_port(wg_name) do
+          port when is_integer(port) ->
+            Process.put(cache_key, port)
+            port
+
+          nil ->
+            Process.put(cache_key, {:missing, now})
+            nil
+        end
     end
   end
 

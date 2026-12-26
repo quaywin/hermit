@@ -75,7 +75,16 @@ defmodule Hermit.Vpn.Inbound.Proxy.RelayerTest do
 
     :gen_tcp.close(socks_sock)
 
+    # Seed cached Req client entries and verify terminate/2 cleans them up
+    if :ets.info(:dns_proxy_cache) != :undefined do
+      :ets.insert(:dns_proxy_cache, {{:client, "127.0.0.1", http_port}, :fake_client})
+    end
+
     # Clean up the process
     GenServer.stop(pid)
+
+    if :ets.info(:dns_proxy_cache) != :undefined do
+      assert :ets.lookup(:dns_proxy_cache, {:client, "127.0.0.1", http_port}) == []
+    end
   end
 end

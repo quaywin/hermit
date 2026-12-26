@@ -26,7 +26,11 @@ defmodule Hermit.Vpn.PairMetrics do
     now = System.system_time(:second)
     last_poll = Map.get(state.metrics || %{}, :inbound_fetched_at, 0)
 
-    now - last_poll >= 300 or not has_inbound_info?(state.metrics || %{}, state.inbound_module)
+    if has_inbound_info?(state.metrics || %{}, state.inbound_module) do
+      now - last_poll >= 300
+    else
+      now - last_poll >= 30
+    end
   end
 
   def has_inbound_info?(metrics, Hermit.Vpn.Inbound.Tailscale) do

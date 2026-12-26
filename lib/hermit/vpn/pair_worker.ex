@@ -687,7 +687,7 @@ defmodule Hermit.Vpn.PairWorker do
           when bytes_received > 0 or state.outbound_module == Hermit.Vpn.Outbound.Local ->
             state =
               if state.wg_status != :running do
-                %{state | wg_status: :running, wg_error_reason: nil, wg_retry_count: 0}
+                %{state | wg_status: :running, wg_error_reason: nil}
                 |> sync_smart_routes_and_relayer()
                 |> broadcast_update()
               else
@@ -805,8 +805,16 @@ defmodule Hermit.Vpn.PairWorker do
             Hermit.Vpn.SniProxy.IpResolver.clear_cache()
           end
 
+          stable? = is_integer(state.started_at) and now - state.started_at >= 60
+
           updated_state =
-            %{state | metrics: metrics, wg_retry_count: 0}
+            %{
+              state
+              | metrics: metrics,
+                wg_retry_count: if(stable?, do: 0, else: state.wg_retry_count),
+                ts_retry_count:
+                  if(stable? and state.ts_status == :running, do: 0, else: state.ts_retry_count)
+            }
             |> broadcast_update()
             |> schedule_metrics_poll()
 
@@ -1172,17 +1180,32 @@ defmodule Hermit.Vpn.PairWorker do
     %{state | current_ping_task: nil}
   end
 
+  @doc false
+  def recovery_backoff_ms(retry_count) when is_integer(retry_count) and retry_count >= 0 do
+    min(5_000 * Integer.pow(2, min(retry_count, 4)), 60_000)
+  end
+
   defp maybe_schedule_wg_recovery(state) do
     if state.status != :stopped do
-      Logger.info("Scheduling WireGuard recovery for pair #{state.id} in 5 seconds...")
-      Process.send_after(self(), :recover_wg, 5000)
+      delay_ms = recovery_backoff_ms(state.wg_retry_count)
+
+      Logger.info(
+        "Scheduling WireGuard recovery for pair #{state.id} in #{div(delay_ms, 1000)} seconds..."
+      )
+
+      Process.send_after(self(), :recover_wg, delay_ms)
     end
   end
 
   defp maybe_schedule_ts_recovery(state) do
     if state.status != :stopped and state.wg_status == :running do
-      Logger.info("Scheduling Tailscale recovery for pair #{state.id} in 5 seconds...")
-      Process.send_after(self(), :recover_ts, 5000)
+      delay_ms = recovery_backoff_ms(state.ts_retry_count)
+
+      Logger.info(
+        "Scheduling Tailscale recovery for pair #{state.id} in #{div(delay_ms, 1000)} seconds..."
+      )
+
+      Process.send_after(self(), :recover_ts, delay_ms)
     end
   end
 
@@ -1282,8 +1305,7 @@ defmodule Hermit.Vpn.PairWorker do
             | ts_status: :running,
               ts_error_reason: nil,
               started_at: System.system_time(:second),
-              ts_port: port,
-              ts_retry_count: 0
+              ts_port: port
           }
           |> broadcast_update()
           |> schedule_metrics_poll()

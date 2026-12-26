@@ -21,7 +21,8 @@ defmodule Hermit.Vpn.DnsWorker do
             last_dns_sync_signature: nil,
             last_synced_upstreams: [],
             subscribed_profile_id: nil,
-            dns_sync_status: :idle
+            dns_sync_status: :idle,
+            retry_count: 0
 
   # --- Client API ---
 
@@ -198,7 +199,8 @@ defmodule Hermit.Vpn.DnsWorker do
               tailscale_override_dns: config.tailscale_override_dns,
               last_dns_sync_signature: new_sig,
               last_synced_upstreams: synced_upstreams,
-              dns_sync_status: if(sync_started?, do: :syncing, else: :idle)
+              dns_sync_status: if(sync_started?, do: :syncing, else: :idle),
+              retry_count: 0
           }
 
           if sync_started? do
@@ -213,8 +215,10 @@ defmodule Hermit.Vpn.DnsWorker do
           {:noreply, new_state}
 
         {:error, reason} ->
-          new_state = %{state | status: :error, error_reason: inspect(reason)}
-          maybe_schedule_recovery(new_state)
+          new_state =
+            %{state | status: :error, error_reason: inspect(reason)}
+            |> maybe_schedule_recovery()
+
           {:noreply, new_state}
       end
     else
@@ -260,14 +264,15 @@ defmodule Hermit.Vpn.DnsWorker do
     if port == state.ts_port do
       Logger.error("DNS Tailscale daemon process exited: #{inspect(reason)}")
 
-      new_state = %{
-        state
-        | status: :error,
-          error_reason: "Daemon exited: #{inspect(reason)}",
-          ts_port: nil
-      }
+      new_state =
+        %{
+          state
+          | status: :error,
+            error_reason: "Daemon exited: #{inspect(reason)}",
+            ts_port: nil
+        }
+        |> maybe_schedule_recovery()
 
-      maybe_schedule_recovery(new_state)
       {:noreply, new_state}
     else
       {:noreply, state}
@@ -353,7 +358,20 @@ defmodule Hermit.Vpn.DnsWorker do
           # Spawn the asynchronous bootstrap process
           spawn_link(fn ->
             res = start_dns_node_async(state.endpoint_id, profile)
-            send(parent, {:dns_node_start_result, res})
+
+            case res do
+              {:ok, ip, port} when is_port(port) ->
+                try do
+                  Port.connect(port, parent)
+                  send(parent, {:dns_node_start_result, {:ok, ip, port}})
+                rescue
+                  ArgumentError ->
+                    send(parent, {:dns_node_start_result, {:error, :port_closed}})
+                end
+
+              other ->
+                send(parent, {:dns_node_start_result, other})
+            end
           end)
 
           {{:ok, :starting}, %{state | status: :starting, error_reason: nil}}
@@ -378,7 +396,8 @@ defmodule Hermit.Vpn.DnsWorker do
            | tailscale_override_dns: false,
              last_dns_sync_signature: :disabled,
              last_synced_upstreams: [],
-             dns_sync_status: :idle
+             dns_sync_status: :idle,
+             retry_count: 0
          }}
 
       endpoint.enabled and state.status == :running ->
@@ -449,15 +468,25 @@ defmodule Hermit.Vpn.DnsWorker do
     end
   end
 
+  @doc false
+  def recovery_backoff_ms(retry_count) when is_integer(retry_count) and retry_count >= 0 do
+    min(5_000 * Integer.pow(2, min(retry_count, 4)), 60_000)
+  end
+
   defp maybe_schedule_recovery(state) do
     endpoint = Hermit.Repo.get(Hermit.Vpn.DnsEndpoint, state.endpoint_id)
 
     if (endpoint && endpoint.enabled) and not mock?() do
+      delay_ms = recovery_backoff_ms(state.retry_count)
+
       Logger.info(
-        "Scheduling DNS node recovery for endpoint #{state.endpoint_id} in 5 seconds..."
+        "Scheduling DNS node recovery for endpoint #{state.endpoint_id} in #{div(delay_ms, 1000)} seconds (attempt #{state.retry_count + 1})..."
       )
 
-      Process.send_after(self(), :retry_start_dns_node, 5000)
+      Process.send_after(self(), :retry_start_dns_node, delay_ms)
+      %{state | retry_count: state.retry_count + 1}
+    else
+      state
     end
   end
 
@@ -900,6 +929,10 @@ defmodule Hermit.Vpn.DnsWorker do
     table_id = 1000 + endpoint_id
     octet = (max(endpoint_id, 1) - 1) |> rem(250)
     host_ip = "10.251.#{octet}.1"
+    pid_path = Path.join([get_storage_base_path(), "dns_#{endpoint_id}", "tailscaled.pid"])
+
+    # Stop any existing tailscaled before deleting the netns so it cannot pin the old netns in kernel slab
+    stop_tailscaled_by_pid(pid_path)
 
     try do
       System.cmd(

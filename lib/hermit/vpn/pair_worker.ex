@@ -38,6 +38,7 @@ defmodule Hermit.Vpn.PairWorker do
     bootstrap_task: nil,
     current_ping_task: nil,
     latency_last_checked_at: 0,
+    wg_started_at: nil,
     last_db_state: nil,
     smart_relayer_pid: nil
   ]
@@ -378,6 +379,7 @@ defmodule Hermit.Vpn.PairWorker do
           wg_error_reason: nil,
           ts_error_reason: nil,
           started_at: nil,
+          wg_started_at: nil,
           metrics: PairMetrics.default_metrics()
       }
       |> cancel_metrics_poll()
@@ -419,6 +421,7 @@ defmodule Hermit.Vpn.PairWorker do
           wg_error_reason: nil,
           ts_error_reason: nil,
           started_at: nil,
+          wg_started_at: nil,
           metrics: PairMetrics.default_metrics(),
           wg_retry_count: 0,
           ts_retry_count: 0
@@ -451,6 +454,7 @@ defmodule Hermit.Vpn.PairWorker do
           ts_error_reason: nil,
           ts_port: nil,
           started_at: nil,
+          wg_started_at: nil,
           metrics: PairMetrics.default_metrics()
       }
       |> cancel_metrics_poll()
@@ -473,6 +477,7 @@ defmodule Hermit.Vpn.PairWorker do
           wg_error_reason: nil,
           ts_error_reason: nil,
           started_at: nil,
+          wg_started_at: nil,
           wg_retry_count: 0,
           ts_retry_count: 0,
           metrics: PairMetrics.default_metrics()
@@ -687,7 +692,12 @@ defmodule Hermit.Vpn.PairWorker do
           when bytes_received > 0 or state.outbound_module == Hermit.Vpn.Outbound.Local ->
             state =
               if state.wg_status != :running do
-                %{state | wg_status: :running, wg_error_reason: nil}
+                %{
+                  state
+                  | wg_status: :running,
+                    wg_error_reason: nil,
+                    wg_started_at: System.system_time(:second)
+                }
                 |> sync_smart_routes_and_relayer()
                 |> broadcast_update()
               else
@@ -805,15 +815,20 @@ defmodule Hermit.Vpn.PairWorker do
             Hermit.Vpn.SniProxy.IpResolver.clear_cache()
           end
 
-          stable? = is_integer(state.started_at) and now - state.started_at >= 60
+          wg_started_at = state.wg_started_at || now
+          wg_stable? = now - wg_started_at >= 60
+
+          ts_stable? =
+            state.ts_status == :running and is_integer(state.started_at) and
+              now - state.started_at >= 60
 
           updated_state =
             %{
               state
               | metrics: metrics,
-                wg_retry_count: if(stable?, do: 0, else: state.wg_retry_count),
-                ts_retry_count:
-                  if(stable? and state.ts_status == :running, do: 0, else: state.ts_retry_count)
+                wg_started_at: wg_started_at,
+                wg_retry_count: if(wg_stable?, do: 0, else: state.wg_retry_count),
+                ts_retry_count: if(ts_stable?, do: 0, else: state.ts_retry_count)
             }
             |> broadcast_update()
             |> schedule_metrics_poll()
@@ -841,6 +856,7 @@ defmodule Hermit.Vpn.PairWorker do
                       ts_status: :stopped,
                       ts_port: nil,
                       started_at: nil,
+                      wg_started_at: nil,
                       wg_error_reason: "WireGuard namespace went down unexpectedly"
                   }
                   |> cancel_metrics_poll()
@@ -899,6 +915,7 @@ defmodule Hermit.Vpn.PairWorker do
               ts_status: :starting,
               wg_error_reason: nil,
               ts_error_reason: nil,
+              wg_started_at: nil,
               wg_retry_count: state.wg_retry_count + 1
           }
           |> cancel_metrics_poll()
@@ -1063,6 +1080,7 @@ defmodule Hermit.Vpn.PairWorker do
             | wg_status: :starting,
               ts_status: new_ts_status,
               ts_port: nil,
+              wg_started_at: nil,
               wg_error_reason: nil,
               ts_error_reason: nil
           }
@@ -1142,6 +1160,7 @@ defmodule Hermit.Vpn.PairWorker do
         state
         | wg_status: :error,
           wg_error_reason: diagnostic_reason,
+          wg_started_at: nil,
           ts_status: if(state.ts_status == :starting, do: :stopped, else: state.ts_status),
           ts_error_reason: nil
       }

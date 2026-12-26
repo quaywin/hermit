@@ -1084,6 +1084,61 @@ defmodule Hermit.Vpn.PairWorkerTest do
     assert PairMetrics.should_poll_inbound?(healthy_due)
   end
 
+  test "resets wg_retry_count independently of ts_status after 60s stability and preserves counts before 60s" do
+    original_config = Application.get_env(:hermit, :docker)
+    Application.put_env(:hermit, :docker, Keyword.put(original_config, :mock_error, nil))
+
+    storage_dir = Path.expand("storage/test_pair_retry_reset", File.cwd!())
+    File.mkdir_p!(storage_dir)
+
+    on_exit(fn ->
+      Application.put_env(:hermit, :docker, original_config)
+      File.rm_rf!(storage_dir)
+    end)
+
+    now = System.system_time(:second)
+
+    base_state = %PairWorker{
+      id: "test_pair_retry_reset",
+      wg_container_name: "hermit_wg_test_pair_retry_reset",
+      storage_dir: storage_dir,
+      status: :running,
+      wg_status: :running,
+      ts_status: :stopped,
+      started_at: nil,
+      wg_started_at: now - 10,
+      wg_retry_count: 3,
+      ts_retry_count: 4,
+      metrics: %{inbound_fetched_at: now},
+      inbound_module: Hermit.Vpn.Inbound.Tailscale,
+      outbound_module: Hermit.Vpn.Outbound.Local
+    }
+
+    # Before 60s stability: wg_retry_count must stay intact
+    {:noreply, after_short_wg} = PairWorker.handle_info(:poll_metrics, base_state)
+    Process.cancel_timer(after_short_wg.metrics_timer)
+    assert after_short_wg.wg_retry_count == 3
+    assert after_short_wg.ts_retry_count == 4
+
+    # After 60s WG stability with TS still stopped (started_at: nil): wg_retry_count resets
+    stable_wg_state = %{base_state | wg_started_at: now - 61}
+    {:noreply, after_stable_wg} = PairWorker.handle_info(:poll_metrics, stable_wg_state)
+    Process.cancel_timer(after_stable_wg.metrics_timer)
+    assert after_stable_wg.wg_retry_count == 0
+    assert after_stable_wg.ts_retry_count == 4
+
+    # TS running < 60s keeps ts_retry_count; TS running >= 60s resets ts_retry_count
+    short_ts_state = %{base_state | ts_status: :running, started_at: now - 10}
+    {:noreply, after_short_ts} = PairWorker.handle_info(:poll_metrics, short_ts_state)
+    Process.cancel_timer(after_short_ts.metrics_timer)
+    assert after_short_ts.ts_retry_count == 4
+
+    stable_ts_state = %{base_state | ts_status: :running, started_at: now - 61}
+    {:noreply, after_stable_ts} = PairWorker.handle_info(:poll_metrics, stable_ts_state)
+    Process.cancel_timer(after_stable_ts.metrics_timer)
+    assert after_stable_ts.ts_retry_count == 0
+  end
+
   defp wait_until_status(pid, target_status, attempts \\ 300)
 
   defp wait_until_status(_pid, target_status, 0) do

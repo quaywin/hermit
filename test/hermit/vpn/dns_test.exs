@@ -207,4 +207,73 @@ defmodule Hermit.Vpn.DnsTest do
     changeset = Hermit.Vpn.InboundProfile.changeset(%Hermit.Vpn.InboundProfile{}, attrs)
     assert changeset.valid?
   end
+
+  test "DnsDeviceResolver.candidate_sockets_for_endpoint/1 resolves endpoint socket and linked inbound profile pairs" do
+    :ok = Ecto.Adapters.SQL.Sandbox.checkout(Hermit.Repo)
+
+    {:ok, dns_profile} =
+      Hermit.Repo.insert(%Hermit.Vpn.DnsConfig{
+        name: "Resolver Socket Test Profile",
+        upstream_dns: "1.1.1.1",
+        custom_rules: []
+      })
+
+    {:ok, inbound_1} =
+      Hermit.Repo.insert(%Hermit.Vpn.InboundProfile{
+        name: "TS Inbound 1",
+        type: "tailscale",
+        config: %{"ts_auth_key" => "k1"}
+      })
+
+    {:ok, inbound_2} =
+      Hermit.Repo.insert(%Hermit.Vpn.InboundProfile{
+        name: "TS Inbound 2",
+        type: "tailscale",
+        config: %{"ts_auth_key" => "k2"}
+      })
+
+    {:ok, _ep_1} =
+      %Hermit.Vpn.DnsEndpoint{}
+      |> Hermit.Vpn.DnsEndpoint.changeset(%{
+        name: "Endpoint 1",
+        dns_profile_id: dns_profile.id,
+        inbound_profile_id: inbound_2.id
+      })
+      |> Hermit.Repo.insert()
+
+    {:ok, ep_2} =
+      %Hermit.Vpn.DnsEndpoint{}
+      |> Hermit.Vpn.DnsEndpoint.changeset(%{
+        name: "Endpoint 2",
+        dns_profile_id: dns_profile.id,
+        inbound_profile_id: inbound_1.id
+      })
+      |> Hermit.Repo.insert()
+
+    assert ep_2.id != inbound_1.id
+
+    {:ok, pair_1} =
+      Hermit.Repo.insert(%Hermit.Vpn.VpnPair{
+        pair_id: "pair_inbound_1",
+        inbound_profile_id: inbound_1.id,
+        wg_config:
+          "[Interface]\nPrivateKey = a\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = b\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0",
+        status: "running"
+      })
+
+    {:ok, pair_2} =
+      Hermit.Repo.insert(%Hermit.Vpn.VpnPair{
+        pair_id: "pair_inbound_2",
+        inbound_profile_id: inbound_2.id,
+        wg_config:
+          "[Interface]\nPrivateKey = a\nAddress = 10.0.0.3/32\n[Peer]\nPublicKey = b\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0",
+        status: "running"
+      })
+
+    sockets = Hermit.Vpn.DnsDeviceResolver.candidate_sockets_for_endpoint(ep_2.id)
+
+    assert "/run/tailscaled.dns_#{ep_2.id}.socket" in sockets
+    assert "/run/tailscaled.#{pair_1.pair_id}.socket" in sockets
+    refute "/run/tailscaled.#{pair_2.pair_id}.socket" in sockets
+  end
 end

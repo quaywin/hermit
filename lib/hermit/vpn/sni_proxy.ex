@@ -155,13 +155,15 @@ defmodule Hermit.Vpn.SniProxy do
     init_table()
 
     # 1. Build a unified domain -> pair_id mapping with proper precedence:
-    # Service Catalog -> Custom Rules overrides -> Legacy Routing Targets
-    domain_mappings =
+    # Pass 1: Service Catalog across all profiles
+    # Pass 2: Custom Rules overrides across all profiles (top/newest wins)
+    {domain_mappings, suppressed} =
       try do
-        Hermit.Repo.all(Hermit.Vpn.DnsConfig)
-        |> Enum.reduce(%{}, fn profile, acc ->
-          # A. Base: Service catalog rules
-          acc =
+        profiles = Hermit.Repo.all(Hermit.Vpn.DnsConfig)
+
+        # Pass 1 (A): Base Service Catalog rules across all profiles
+        service_mappings =
+          Enum.reduce(profiles, %{}, fn profile, acc ->
             case profile.services do
               services when is_map(services) ->
                 Enum.reduce(services, acc, fn {svc_id, cfg}, inner_acc ->
@@ -182,11 +184,15 @@ defmodule Hermit.Vpn.SniProxy do
               _ ->
                 acc
             end
+          end)
 
-          # B. Override: Custom domain rules (always take precedence)
+        # Pass 2 (B): Override with Custom Domain Rules across all profiles (newest/top-of-list wins)
+        Enum.reduce(profiles, {service_mappings, MapSet.new()}, fn profile, {acc, sup_acc} ->
           case profile.custom_rules do
             rules when is_list(rules) ->
-              Enum.reduce(rules, acc, fn rule, inner_acc ->
+              rules
+              |> Enum.reverse()
+              |> Enum.reduce({acc, sup_acc}, fn rule, {inner_acc, inner_sup} ->
                 action = Map.get(rule, "action") || Map.get(rule, :action)
                 domain = Map.get(rule, "domain") || Map.get(rule, :domain)
 
@@ -206,32 +212,49 @@ defmodule Hermit.Vpn.SniProxy do
                           Map.get(rule, "proxy_pair_id") || Map.get(rule, :proxy_pair_id)
 
                       if is_binary(pair_id) and pair_id != "" do
-                        Enum.reduce(domain_items, inner_acc, fn norm, m_acc ->
-                          Map.put(m_acc, norm, pair_id)
+                        Enum.reduce(domain_items, {inner_acc, inner_sup}, fn norm,
+                                                                             {m_acc, s_acc} ->
+                          bare = bare_domain(norm)
+
+                          cleaned =
+                            m_acc
+                            |> Map.delete(bare)
+                            |> Map.delete("*." <> bare)
+                            |> Map.put(norm, pair_id)
+
+                          {cleaned, MapSet.delete(s_acc, bare)}
                         end)
                       else
-                        inner_acc
+                        {inner_acc, inner_sup}
                       end
 
-                    act when act in ["block", "bypass"] ->
-                      Enum.reduce(domain_items, inner_acc, fn norm, m_acc ->
-                        Map.delete(m_acc, norm)
+                    act
+                    when act in ["block", "bypass", "redirect", "forward_dns", "forward_proxy"] ->
+                      Enum.reduce(domain_items, {inner_acc, inner_sup}, fn norm, {m_acc, s_acc} ->
+                        bare = bare_domain(norm)
+
+                        cleaned =
+                          m_acc
+                          |> Map.delete(bare)
+                          |> Map.delete("*." <> bare)
+
+                        {cleaned, MapSet.put(s_acc, bare)}
                       end)
 
                     _ ->
-                      inner_acc
+                      {inner_acc, inner_sup}
                   end
                 else
-                  inner_acc
+                  {inner_acc, inner_sup}
                 end
               end)
 
             _ ->
-              acc
+              {acc, sup_acc}
           end
         end)
       rescue
-        _ -> %{}
+        _ -> {%{}, MapSet.new()}
       end
 
     # 2. Incorporate legacy routing_targets from VpnPairs if any (without overwriting explicit rules)
@@ -249,7 +272,14 @@ defmodule Hermit.Vpn.SniProxy do
 
           Enum.reduce(parsed.domains, acc, fn d, inner_acc ->
             norm = String.downcase(String.trim(d))
-            Map.put_new(inner_acc, norm, pair.pair_id)
+            bare = bare_domain(norm)
+
+            if MapSet.member?(suppressed, bare) or Map.has_key?(inner_acc, bare) or
+                 Map.has_key?(inner_acc, "*." <> bare) do
+              inner_acc
+            else
+              Map.put_new(inner_acc, norm, pair.pair_id)
+            end
           end)
         end)
       rescue
@@ -287,6 +317,9 @@ defmodule Hermit.Vpn.SniProxy do
 
     :ok
   end
+
+  defp bare_domain("*." <> rest), do: rest
+  defp bare_domain(domain), do: domain
 
   @doc """
   Matches a requested domain against the registered routes.

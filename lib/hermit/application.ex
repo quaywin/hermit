@@ -52,6 +52,7 @@ defmodule Hermit.Application do
              {Hermit.Vpn.Outbound.WarpBridge, []},
              {Hermit.Vpn.DynamicSupervisor, []},
              {Hermit.Vpn.DnsSupervisor, []},
+             {Hermit.Vpn.FirewallGuard, []},
              {Task.Supervisor, name: Hermit.Vpn.SniProxy.TaskSupervisor},
              {Hermit.Vpn.SniProxy.Server, []}
            ],
@@ -467,17 +468,20 @@ defmodule Hermit.Application do
   end
 
   def setup_iptables_host(force \\ false) do
-    interfaces = ["dns_h+", "loc+", "vh+", "wg+"]
+    :global.trans({__MODULE__, :setup_iptables_host}, fn ->
+      do_setup_iptables_host(force)
+    end)
+  end
+
+  defp do_setup_iptables_host(force) do
+    # Insert dns_h+ last with `-I ... 1` so it ends up at the very top of INPUT/FORWARD
+    interfaces = ["wg+", "vh+", "loc+", "dns_h+"]
     http_port = Hermit.Vpn.SniProxy.Server.http_port()
     https_port = Hermit.Vpn.SniProxy.Server.https_port()
 
     if System.find_executable("iptables") && (force or has_ts_input_chain?("iptables")) do
       try do
-        Enum.each(interfaces, fn iface ->
-          ensure_iptables_rule("iptables", ["INPUT", "-i", iface, "-j", "ACCEPT"])
-          ensure_iptables_rule("iptables", ["FORWARD", "-i", iface, "-j", "ACCEPT"])
-          ensure_iptables_rule("iptables", ["FORWARD", "-o", iface, "-j", "ACCEPT"])
-        end)
+        reconcile_iptables_interfaces("iptables", interfaces)
 
         if sni_host_redirect_enabled?() do
           ensure_iptables_nat_rule("iptables", [
@@ -516,11 +520,7 @@ defmodule Hermit.Application do
 
     if System.find_executable("ip6tables") && (force or has_ts_input_chain?("ip6tables")) do
       try do
-        Enum.each(interfaces, fn iface ->
-          ensure_iptables_rule("ip6tables", ["INPUT", "-i", iface, "-j", "ACCEPT"])
-          ensure_iptables_rule("ip6tables", ["FORWARD", "-i", iface, "-j", "ACCEPT"])
-          ensure_iptables_rule("ip6tables", ["FORWARD", "-o", iface, "-j", "ACCEPT"])
-        end)
+        reconcile_iptables_interfaces("ip6tables", interfaces)
       rescue
         _ -> :ok
       end
@@ -529,8 +529,117 @@ defmodule Hermit.Application do
     :ok
   end
 
+  defp reconcile_iptables_interfaces(binary, interfaces) do
+    input_rules = read_iptables_chain(binary, "INPUT")
+
+    Enum.each(interfaces, fn iface ->
+      ensure_iptables_rule_above(
+        binary,
+        input_rules,
+        "INPUT",
+        ["-i", iface, "-j", "ACCEPT"],
+        "-A INPUT -j ts-input"
+      )
+    end)
+
+    forward_rules = read_iptables_chain(binary, "FORWARD")
+
+    Enum.each(interfaces, fn iface ->
+      ensure_iptables_rule_above(
+        binary,
+        forward_rules,
+        "FORWARD",
+        ["-o", iface, "-j", "ACCEPT"],
+        "-A FORWARD -j ts-forward"
+      )
+
+      ensure_iptables_rule_above(
+        binary,
+        forward_rules,
+        "FORWARD",
+        ["-i", iface, "-j", "ACCEPT"],
+        "-A FORWARD -j ts-forward"
+      )
+    end)
+  end
+
+  defp iptables_cmd(binary, args) do
+    System.cmd(binary, ["-w", "5" | args], stderr_to_stdout: true)
+  end
+
+  defp read_iptables_chain(binary, chain) do
+    case iptables_cmd(binary, ["-S", chain]) do
+      {output, 0} -> output
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  @doc false
+  def iptables_rule_needs_reposition?(chain_output, expected_rule, barrier_jump)
+      when is_binary(chain_output) and is_binary(expected_rule) do
+    lines = String.split(chain_output, "\n", trim: true)
+
+    rule_indices =
+      lines
+      |> Enum.with_index()
+      |> Enum.filter(fn {line, _idx} -> line == expected_rule end)
+      |> Enum.map(&elem(&1, 1))
+
+    barrier_idx =
+      if is_binary(barrier_jump) do
+        Enum.find_index(lines, &(&1 == barrier_jump))
+      else
+        nil
+      end
+
+    case rule_indices do
+      [] -> true
+      [idx] -> not is_nil(barrier_idx) and idx > barrier_idx
+      _multiple -> true
+    end
+  end
+
+  defp ensure_iptables_rule_above(binary, nil, chain, rest, _barrier_jump) do
+    ensure_iptables_rule(binary, [chain | rest])
+  end
+
+  defp ensure_iptables_rule_above(binary, chain_output, chain, rest, barrier_jump) do
+    expected_rule = Enum.join(["-A", chain | rest], " ")
+
+    if iptables_rule_needs_reposition?(chain_output, expected_rule, barrier_jump) do
+      deleted_count = delete_all_iptables_rules(binary, chain, rest, 20)
+
+      case iptables_cmd(binary, ["-I", chain, "1" | rest]) do
+        {_, 0} ->
+          if deleted_count > 0 do
+            Logger.warning(
+              "Repositioned #{binary} rule '#{expected_rule}' above '#{barrier_jump}' (removed #{deleted_count} misplaced/duplicate copy(ies))"
+            )
+          end
+
+        {err, _code} ->
+          Logger.warning(
+            "Failed to insert #{binary} rule '#{expected_rule}': #{String.trim(err)}"
+          )
+      end
+    end
+
+    :ok
+  end
+
+  defp delete_all_iptables_rules(_binary, _chain, _rest, 0), do: 0
+
+  defp delete_all_iptables_rules(binary, chain, rest, max_attempts) do
+    case iptables_cmd(binary, ["-D", chain | rest]) do
+      {_, 0} -> 1 + delete_all_iptables_rules(binary, chain, rest, max_attempts - 1)
+      _ -> 0
+    end
+  end
+
   defp has_ts_input_chain?(binary) do
-    case System.cmd(binary, ["-L", "ts-input", "-n"], stderr_to_stdout: true) do
+    case iptables_cmd(binary, ["-L", "ts-input", "-n"]) do
       {_, 0} -> true
       _ -> false
     end
@@ -608,32 +717,80 @@ defmodule Hermit.Application do
   end
 
   defp ensure_iptables_nat_rule(binary, [chain | rest]) do
-    case System.cmd(binary, ["-t", "nat", "-C", chain | rest], stderr_to_stdout: true) do
+    case iptables_cmd(binary, ["-t", "nat", "-C", chain | rest]) do
       {_, 0} ->
         :ok
 
       _ ->
-        System.cmd(binary, ["-t", "nat", "-I", chain, "1" | rest], stderr_to_stdout: true)
+        iptables_cmd(binary, ["-t", "nat", "-I", chain, "1" | rest])
         :ok
     end
   end
 
   defp ensure_iptables_rule(binary, [chain | rest]) do
-    case System.cmd(binary, ["-C", chain | rest], stderr_to_stdout: true) do
+    case iptables_cmd(binary, ["-C", chain | rest]) do
       {_, 0} ->
         :ok
 
       _ ->
-        System.cmd(binary, ["-I", chain, "1" | rest], stderr_to_stdout: true)
+        iptables_cmd(binary, ["-I", chain, "1" | rest])
         :ok
     end
   end
 
   defp mock?, do: Hermit.mock?()
 
+  @doc false
+  def hermit_daemon_cmdline?(cmdline, storage_base) when is_binary(cmdline) do
+    cmd = String.replace(cmdline, "\0", " ")
+
+    (String.contains?(cmd, "tailscaled") and String.contains?(cmd, "/run/tailscaled.")) or
+      (String.contains?(cmd, "3proxy") and is_binary(storage_base) and storage_base != "" and
+         String.contains?(cmd, storage_base))
+  end
+
+  def hermit_daemon_cmdline?(_, _), do: false
+
+  defp stop_orphaned_hermit_daemons do
+    storage_base =
+      Application.get_env(:hermit, :storage, [])
+      |> Keyword.get(:base_path, "/var/lib/hermit")
+
+    pid_files =
+      Path.wildcard(Path.join([storage_base, "dns_*", "tailscaled.pid"])) ++
+        Path.wildcard(Path.join([storage_base, "*", "tailscale", "tailscaled.pid"])) ++
+        Path.wildcard(Path.join([storage_base, "*", "3proxy.pid"]))
+
+    Enum.each(pid_files, fn pid_file ->
+      with {:ok, pid_raw} <- File.read(pid_file),
+           pid when pid != "" <- String.trim(pid_raw),
+           true <- Regex.match?(~r/^\d+$/, pid),
+           {:ok, cmdline} <- File.read("/proc/#{pid}/cmdline"),
+           true <- hermit_daemon_cmdline?(cmdline, storage_base) do
+        Logger.info("Stopping orphaned Hermit daemon (PID #{pid}) before netns cleanup")
+        _ = System.cmd("kill", [pid], stderr_to_stdout: true)
+        Process.sleep(100)
+
+        case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
+          {_, 0} -> _ = System.cmd("kill", ["-9", pid], stderr_to_stdout: true)
+          _ -> :ok
+        end
+      else
+        _ -> :ok
+      end
+    end)
+
+    Path.wildcard("/run/tailscaled.*.socket")
+    |> Enum.each(&File.rm/1)
+  rescue
+    e ->
+      Logger.warning("Failed to stop orphaned Hermit daemons: #{inspect(e)}")
+  end
+
   defp clean_stale_netns do
     if :os.type() == {:unix, :linux} and not mock?() do
       Logger.info("Cleaning up stale network namespaces...")
+      stop_orphaned_hermit_daemons()
       netns_dir = "/var/run/netns"
 
       if File.exists?(netns_dir) do

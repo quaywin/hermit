@@ -203,4 +203,162 @@ defmodule Hermit.Services.SniProxySyncTest do
     assert {nil, nil, nil} = Rules.match("blocked.example.com", compiled)
     assert {"block", nil, nil} = Rules.match("active.example.com", compiled)
   end
+
+  test "exact bypass custom rule removes service wildcard route from SniProxy while preserving sibling CDN domains" do
+    profile =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "YouTube Service Bypass Override",
+        upstream_dns: "1.1.1.1",
+        services: %{
+          "youtube" => %{"action" => "route_tunnel", "pair_id" => "wg_us"}
+        },
+        custom_rules: [
+          %{"domain" => "youtube.com", "action" => "bypass", "value" => nil}
+        ]
+      })
+      |> Hermit.Repo.insert!()
+
+    on_exit(fn ->
+      SniProxy.unregister_pair("wg_us")
+    end)
+
+    SniProxy.sync_all_routes()
+
+    assert :nomatch = SniProxy.match("youtube.com")
+    assert :nomatch = SniProxy.match("www.youtube.com")
+    assert {:ok, "wg_us"} = SniProxy.match("rr1.googlevideo.com")
+
+    compiled = Rules.precompile(profile)
+    assert {"bypass", nil, nil} = Rules.match("youtube.com", compiled)
+    assert {"bypass", nil, nil} = Rules.match("www.youtube.com", compiled)
+    assert {"route_tunnel", "wg_us", nil} = Rules.match("rr1.googlevideo.com", compiled)
+  end
+
+  test "newer top-of-list exact bypass rule overrides older wildcard route_tunnel custom rule" do
+    profile =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Top-of-List Bypass Precedence",
+        upstream_dns: "1.1.1.1",
+        custom_rules: [
+          %{"domain" => "youtube.com", "action" => "bypass", "value" => nil},
+          %{"domain" => "*.youtube.com", "action" => "route_tunnel", "value" => "wg_us"}
+        ]
+      })
+      |> Hermit.Repo.insert!()
+
+    on_exit(fn ->
+      SniProxy.unregister_pair("wg_us")
+    end)
+
+    SniProxy.sync_all_routes()
+
+    assert :nomatch = SniProxy.match("youtube.com")
+    assert :nomatch = SniProxy.match("www.youtube.com")
+
+    compiled = Rules.precompile(profile)
+    assert {"bypass", nil, nil} = Rules.match("youtube.com", compiled)
+    assert {"bypass", nil, nil} = Rules.match("www.youtube.com", compiled)
+  end
+
+  test "bypass custom rule prevents legacy VpnPair routing_targets from re-adding wildcard route" do
+    _profile =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Legacy Routing Target Suppression",
+        upstream_dns: "1.1.1.1",
+        custom_rules: [
+          %{"domain" => "youtube.com", "action" => "bypass", "value" => nil}
+        ]
+      })
+      |> Hermit.Repo.insert!()
+
+    _pair =
+      %Hermit.Vpn.VpnPair{
+        pair_id: "wg_legacy_yt",
+        wg_config:
+          "[Interface]\nPrivateKey = a\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = b\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0",
+        status: "running",
+        inbound_config: %{"routing_targets" => "*.youtube.com, example.org"}
+      }
+      |> Hermit.Repo.insert!()
+
+    on_exit(fn ->
+      SniProxy.unregister_pair("wg_legacy_yt")
+    end)
+
+    SniProxy.sync_all_routes()
+
+    assert :nomatch = SniProxy.match("youtube.com")
+    assert :nomatch = SniProxy.match("www.youtube.com")
+    assert {:ok, "wg_legacy_yt"} = SniProxy.match("example.org")
+  end
+
+  test "multi-profile two-pass sync ensures custom bypass overrides services from other profiles" do
+    _profile_with_bypass =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Profile 1 Bypass",
+        upstream_dns: "1.1.1.1",
+        services: %{},
+        custom_rules: [
+          %{"domain" => "youtube.com", "action" => "bypass", "value" => nil}
+        ]
+      })
+      |> Hermit.Repo.insert!()
+
+    _profile_with_service =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Profile 2 Service Only",
+        upstream_dns: "1.1.1.1",
+        services: %{
+          "youtube" => %{"action" => "route_tunnel", "pair_id" => "wg_us"}
+        },
+        custom_rules: []
+      })
+      |> Hermit.Repo.insert!()
+
+    on_exit(fn ->
+      SniProxy.unregister_pair("wg_us")
+    end)
+
+    SniProxy.sync_all_routes()
+
+    assert :nomatch = SniProxy.match("youtube.com")
+    assert :nomatch = SniProxy.match("www.youtube.com")
+    assert {:ok, "wg_us"} = SniProxy.match("rr1.googlevideo.com")
+  end
+
+  test "custom redirect and forward_dns rules remove routed service wildcard from SniProxy" do
+    _profile =
+      %DnsConfig{}
+      |> DnsConfig.changeset(%{
+        name: "Non-Tunnel Custom Overrides",
+        upstream_dns: "1.1.1.1",
+        services: %{
+          "youtube" => %{"action" => "route_tunnel", "pair_id" => "wg_us"},
+          "netflix" => %{"action" => "route_tunnel", "pair_id" => "wg_us"}
+        },
+        custom_rules: [
+          %{"domain" => "youtube.com", "action" => "redirect", "value" => "10.0.0.5"},
+          %{"domain" => "netflix.com", "action" => "forward_dns", "value" => "1.1.1.1"}
+        ]
+      })
+      |> Hermit.Repo.insert!()
+
+    on_exit(fn ->
+      SniProxy.unregister_pair("wg_us")
+    end)
+
+    SniProxy.sync_all_routes()
+
+    assert :nomatch = SniProxy.match("youtube.com")
+    assert :nomatch = SniProxy.match("www.youtube.com")
+    assert :nomatch = SniProxy.match("netflix.com")
+    assert :nomatch = SniProxy.match("www.netflix.com")
+    assert {:ok, "wg_us"} = SniProxy.match("rr1.googlevideo.com")
+    assert {:ok, "wg_us"} = SniProxy.match("video.nflxvideo.net")
+  end
 end

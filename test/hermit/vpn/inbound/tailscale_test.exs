@@ -161,4 +161,29 @@ defmodule Hermit.Vpn.Inbound.TailscaleTest do
                (is_binary(result) and Regex.match?(~r/^\d+\.\d+\.\d+\.\d+$/, result))
     end
   end
+
+  describe "netns_policy_rule_args/2" do
+    test "assigns explicit priority 100 above Tailscale rules (5210..5270)" do
+      args = Tailscale.netns_policy_rule_args("hermit_wg_p1", 41698)
+
+      assert args == [
+               "netns",
+               "exec",
+               "hermit_wg_p1",
+               "ip",
+               "rule",
+               "add",
+               "sport",
+               "41698",
+               "table",
+               "200",
+               "priority",
+               "100"
+             ]
+
+      priority_idx = Enum.find_index(args, &(&1 == "priority"))
+      priority = args |> Enum.at(priority_idx + 1) |> String.to_integer()
+      assert priority < 5210
+    end
+  end
 end

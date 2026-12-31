@@ -91,4 +91,28 @@ defmodule Hermit.Vpn.Outbound.WireGuardTest do
       assert WireGuard.parse_mtu(config) == "1360"
     end
   end
+
+  describe "build_nftables_script/1" do
+    test "places ipv6 reject rule strictly before forward accept when block_ipv6 is true" do
+      script = WireGuard.build_nftables_script(true)
+      lines = String.split(script, "\n", trim: true)
+
+      ipv6_idx =
+        Enum.find_index(lines, &String.contains?(&1, "meta nfproto ipv6 reject"))
+
+      accept_idx =
+        Enum.find_index(lines, &(&1 == "add rule inet hermit_ns forward accept"))
+
+      assert is_integer(ipv6_idx)
+      assert is_integer(accept_idx)
+      assert ipv6_idx < accept_idx
+    end
+
+    test "omits ipv6 reject rule when block_ipv6 is false" do
+      script = WireGuard.build_nftables_script(false)
+
+      refute String.contains?(script, "meta nfproto ipv6 reject")
+      assert String.contains?(script, "add rule inet hermit_ns forward accept")
+    end
+  end
 end

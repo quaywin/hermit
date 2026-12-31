@@ -47,6 +47,34 @@ defmodule HermitWeb.DnsProfileLiveTest do
     assert html =~ "DNS Profile: Kids Filter"
   end
 
+  test "newly created DNS Profile inherits existing global services and custom_rules", %{
+    conn: conn,
+    default_profile: default_profile
+  } do
+    global_services = %{"netflix" => %{"action" => "route_tunnel", "pair_id" => "wg_us"}}
+    global_rules = [%{"domain" => "youtube.com", "action" => "bypass", "value" => nil}]
+
+    default_profile
+    |> DnsConfig.changeset(%{services: global_services, custom_rules: global_rules})
+    |> Hermit.Repo.update!()
+
+    {:ok, view, _html} = live(conn, ~p"/dns")
+    view |> element("button", "Create DNS Profile") |> render_click()
+
+    view
+    |> form("form[phx-submit=save_profile]", %{
+      "dns_config" => %{
+        "name" => "Inherited Profile",
+        "upstream_dns" => "1.1.1.3, 1.0.0.3"
+      }
+    })
+    |> render_submit()
+
+    created = Hermit.Repo.get_by!(DnsConfig, name: "Inherited Profile")
+    assert created.services == global_services
+    assert created.custom_rules == global_rules
+  end
+
   test "switches cloud DNS provider, preset, protocol, and toggles IPv6", %{
     conn: conn,
     default_profile: profile

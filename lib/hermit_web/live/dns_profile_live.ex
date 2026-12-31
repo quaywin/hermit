@@ -185,7 +185,21 @@ defmodule HermitWeb.DnsProfileLive do
 
   @impl true
   def handle_event("save_profile", %{"dns_config" => params}, socket) do
-    changeset = DnsConfig.changeset(%DnsConfig{}, params)
+    existing_global =
+      Hermit.Repo.get_by(DnsConfig, name: "Default DNS Profile") ||
+        Hermit.Repo.get_by(DnsConfig, name: "Global DNS Configuration") ||
+        Hermit.Repo.one(from(d in DnsConfig, order_by: [asc: d.id], limit: 1))
+
+    attrs =
+      if existing_global do
+        params
+        |> Map.put_new("services", existing_global.services || %{})
+        |> Map.put_new("custom_rules", existing_global.custom_rules || [])
+      else
+        params
+      end
+
+    changeset = DnsConfig.changeset(%DnsConfig{}, attrs)
 
     case Hermit.Repo.insert(changeset) do
       {:ok, profile} ->

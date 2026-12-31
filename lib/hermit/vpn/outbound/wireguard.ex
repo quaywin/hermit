@@ -463,7 +463,8 @@ defmodule Hermit.Vpn.Outbound.WireGuard do
     |> Enum.join("\n")
   end
 
-  defp setup_wireguard_nftables(wg_name, block_ipv6, storage_dir) do
+  @doc false
+  def build_nftables_script(block_ipv6) do
     ipv6_rule =
       if block_ipv6 do
         "add rule inet hermit_ns forward meta nfproto ipv6 reject with icmpv6 type port-unreachable\n"
@@ -471,16 +472,19 @@ defmodule Hermit.Vpn.Outbound.WireGuard do
         ""
       end
 
-    script =
-      """
-      add table inet hermit_ns
-      flush table inet hermit_ns
-      add chain inet hermit_ns forward { type filter hook forward priority filter ; }
-      add chain inet hermit_ns postrouting { type nat hook postrouting priority srcnat ; }
-      add rule inet hermit_ns forward tcp flags syn tcp option maxseg size set rt mtu
-      add rule inet hermit_ns forward accept
-      add rule inet hermit_ns postrouting oifname wg0 masquerade
-      """ <> ipv6_rule
+    """
+    add table inet hermit_ns
+    flush table inet hermit_ns
+    add chain inet hermit_ns forward { type filter hook forward priority filter ; }
+    add chain inet hermit_ns postrouting { type nat hook postrouting priority srcnat ; }
+    add rule inet hermit_ns forward tcp flags syn tcp option maxseg size set rt mtu
+    #{ipv6_rule}add rule inet hermit_ns forward accept
+    add rule inet hermit_ns postrouting oifname wg0 masquerade
+    """
+  end
+
+  defp setup_wireguard_nftables(wg_name, block_ipv6, storage_dir) do
+    script = build_nftables_script(block_ipv6)
 
     nft_path = Path.join(storage_dir, "nftables.conf")
 
@@ -552,6 +556,30 @@ defmodule Hermit.Vpn.Outbound.WireGuard do
              "mtu"
            ]),
          {:ok, _} <-
+           (if block_ipv6 do
+              run_cmd("ip", [
+                "netns",
+                "exec",
+                wg_name,
+                "nft",
+                "add",
+                "rule",
+                "inet",
+                "hermit_ns",
+                "forward",
+                "meta",
+                "nfproto",
+                "ipv6",
+                "reject",
+                "with",
+                "icmpv6",
+                "type",
+                "port-unreachable"
+              ])
+            else
+              {:ok, :skipped}
+            end),
+         {:ok, _} <-
            run_cmd("ip", [
              "netns",
              "exec",
@@ -563,45 +591,21 @@ defmodule Hermit.Vpn.Outbound.WireGuard do
              "hermit_ns",
              "forward",
              "accept"
-           ]),
-         {:ok, _} <-
-           run_cmd("ip", [
-             "netns",
-             "exec",
-             wg_name,
-             "nft",
-             "add",
-             "rule",
-             "inet",
-             "hermit_ns",
-             "postrouting",
-             "oifname",
-             "wg0",
-             "masquerade"
            ]) do
-      if block_ipv6 do
-        run_cmd("ip", [
-          "netns",
-          "exec",
-          wg_name,
-          "nft",
-          "add",
-          "rule",
-          "inet",
-          "hermit_ns",
-          "forward",
-          "meta",
-          "nfproto",
-          "ipv6",
-          "reject",
-          "with",
-          "icmpv6",
-          "type",
-          "port-unreachable"
-        ])
-      else
-        {:ok, :skipped}
-      end
+      run_cmd("ip", [
+        "netns",
+        "exec",
+        wg_name,
+        "nft",
+        "add",
+        "rule",
+        "inet",
+        "hermit_ns",
+        "postrouting",
+        "oifname",
+        "wg0",
+        "masquerade"
+      ])
     end
   end
 

@@ -38,11 +38,15 @@ defmodule Hermit.Dns.Rules do
   end
 
   def precompile(rules) when is_list(rules) do
-    precompile_rules_list(rules)
+    rules
+    |> Enum.reverse()
+    |> precompile_rules_list()
   end
 
   def precompile(rules) when is_map(rules) do
-    precompile_rules_list(Map.get(rules, "custom_rules", []) || [])
+    (Map.get(rules, "custom_rules", []) || [])
+    |> Enum.reverse()
+    |> precompile_rules_list()
   end
 
   def precompile(_), do: %{}
@@ -75,8 +79,9 @@ defmodule Hermit.Dns.Rules do
         []
       end
 
-    # Put service_rules first and custom_rules second so that custom_rules take precedence
-    all_rules = service_rules ++ (custom_rules || [])
+    # Put service_rules first and reversed custom_rules second so that custom_rules
+    # take precedence over services, and newer (top-of-list) custom rules win over older ones
+    all_rules = service_rules ++ Enum.reverse(custom_rules || [])
     precompile_rules_list(all_rules)
   end
 

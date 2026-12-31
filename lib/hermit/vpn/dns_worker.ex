@@ -580,7 +580,6 @@ defmodule Hermit.Vpn.DnsWorker do
     table_id = 1000 + endpoint_id
     octet = (max(endpoint_id, 1) - 1) |> rem(250)
     host_ip = "10.251.#{octet}.1"
-    subnet = "10.251.#{octet}.0/30"
     port = 5400 + endpoint_id
     ts_port = Hermit.Vpn.Inbound.Tailscale.resolve_port("dns_#{endpoint_id}", profile_config)
     host_ts_ip = Hermit.Vpn.Inbound.Tailscale.get_host_tailscale_ip()
@@ -719,30 +718,13 @@ defmodule Hermit.Vpn.DnsWorker do
                  "dev",
                  "eth0"
                ]),
-             # NAT routing on Host via unified Hermit.Vpn.Nat module
-             :ok <-
-               Hermit.Vpn.Nat.setup_nat(
-                 "hermit_dns_endpoint_#{endpoint_id}",
-                 subnet,
-                 ns_ip,
-                 ts_port
-               ),
              # DNAT port redirection inside namespace using nftables
              {:ok, _} <-
                setup_dns_nftables(ns, host_ip, port, storage_dir, host_ts_ip),
 
              # Source policy routing on host (replacing global route)
              {:ok, _} <-
-               run_cmd("ip", [
-                 "rule",
-                 "add",
-                 "from",
-                 host_ip,
-                 "to",
-                 "100.64.0.0/10",
-                 "table",
-                 to_string(table_id)
-               ]),
+               run_cmd("ip", host_policy_rule_args(host_ip, table_id)),
              {:ok, _} <-
                run_cmd("ip", [
                  "route",
@@ -923,6 +905,22 @@ defmodule Hermit.Vpn.DnsWorker do
         cleanup_namespace(endpoint_id)
         {:error, reason}
     end
+  end
+
+  @doc false
+  def host_policy_rule_args(host_ip, table_id) do
+    [
+      "rule",
+      "add",
+      "from",
+      host_ip,
+      "to",
+      "100.64.0.0/10",
+      "table",
+      to_string(table_id),
+      "priority",
+      to_string(table_id)
+    ]
   end
 
   defp cleanup_namespace(endpoint_id) do

@@ -1343,18 +1343,7 @@ defmodule Hermit.Vpn.Inbound.Tailscale do
       "200"
     ])
 
-    System.cmd("ip", [
-      "netns",
-      "exec",
-      ns,
-      "ip",
-      "rule",
-      "add",
-      "sport",
-      to_string(ts_port),
-      "table",
-      "200"
-    ])
+    System.cmd("ip", netns_policy_rule_args(ns, ts_port))
 
     System.cmd("ip", ["netns", "exec", ns, "sysctl", "-w", "net.ipv4.conf.eth0.rp_filter=0"],
       stderr_to_stdout: true
@@ -1367,6 +1356,24 @@ defmodule Hermit.Vpn.Inbound.Tailscale do
     :ok
   rescue
     _ -> :ok
+  end
+
+  @doc false
+  def netns_policy_rule_args(ns, ts_port) do
+    [
+      "netns",
+      "exec",
+      ns,
+      "ip",
+      "rule",
+      "add",
+      "sport",
+      to_string(ts_port),
+      "table",
+      "200",
+      "priority",
+      "100"
+    ]
   end
 
   defp cleanup_tailscale_netns_policy_routing(ns) do

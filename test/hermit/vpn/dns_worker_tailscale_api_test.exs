@@ -666,4 +666,27 @@ defmodule Hermit.Vpn.DnsWorkerTailscaleApiTest do
       assert DnsWorker.recovery_backoff_ms(10) == 60_000
     end
   end
+
+  describe "host_policy_rule_args/2" do
+    test "sets an explicit priority strictly above host Tailscale rules (5210..5270)" do
+      args = DnsWorker.host_policy_rule_args("10.251.0.1", 1001)
+
+      assert args == [
+               "rule",
+               "add",
+               "from",
+               "10.251.0.1",
+               "to",
+               "100.64.0.0/10",
+               "table",
+               "1001",
+               "priority",
+               "1001"
+             ]
+
+      priority_idx = Enum.find_index(args, &(&1 == "priority"))
+      priority = args |> Enum.at(priority_idx + 1) |> String.to_integer()
+      assert priority < 5210
+    end
+  end
 end

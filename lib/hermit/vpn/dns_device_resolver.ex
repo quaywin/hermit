@@ -62,21 +62,21 @@ defmodule Hermit.Vpn.DnsDeviceResolver do
         _ ->
           is_ts =
             try do
-              case Hermit.Repo.get(Hermit.Vpn.InboundProfile, profile_id) do
-                %Hermit.Vpn.InboundProfile{type: "tailscale"} ->
-                  true
+              case Hermit.Repo.get(Hermit.Vpn.DnsEndpoint, profile_id) do
+                %Hermit.Vpn.DnsEndpoint{inbound_profile_id: inbound_id}
+                when not is_nil(inbound_id) ->
+                  case Hermit.Repo.get(Hermit.Vpn.InboundProfile, inbound_id) do
+                    %Hermit.Vpn.InboundProfile{type: "tailscale"} -> true
+                    _ -> false
+                  end
 
-                _ ->
-                  case Hermit.Repo.get(Hermit.Vpn.DnsEndpoint, profile_id) do
-                    %Hermit.Vpn.DnsEndpoint{inbound_profile_id: inbound_id}
-                    when not is_nil(inbound_id) ->
-                      case Hermit.Repo.get(Hermit.Vpn.InboundProfile, inbound_id) do
-                        %Hermit.Vpn.InboundProfile{type: "tailscale"} -> true
-                        _ -> false
-                      end
+                %Hermit.Vpn.DnsEndpoint{} ->
+                  false
 
-                    _ ->
-                      false
+                nil ->
+                  case Hermit.Repo.get(Hermit.Vpn.InboundProfile, profile_id) do
+                    %Hermit.Vpn.InboundProfile{type: "tailscale"} -> true
+                    _ -> false
                   end
               end
             rescue
@@ -101,19 +101,24 @@ defmodule Hermit.Vpn.DnsDeviceResolver do
 
   @impl true
   def handle_info(:periodic_update, state) do
-    active_profile_ids =
+    active_endpoint_ids =
       try do
         import Ecto.Query
 
         Hermit.Repo.all(
-          from(i in Hermit.Vpn.InboundProfile, where: i.type == "tailscale", select: i.id)
+          from(e in Hermit.Vpn.DnsEndpoint,
+            join: i in Hermit.Vpn.InboundProfile,
+            on: e.inbound_profile_id == i.id,
+            where: i.type == "tailscale",
+            select: e.id
+          )
         )
       rescue
         _ -> []
       end
 
-    Enum.each(active_profile_ids, fn profile_id ->
-      trigger_update(profile_id)
+    Enum.each(active_endpoint_ids, fn endpoint_id ->
+      trigger_update(endpoint_id)
     end)
 
     # Schedule next update in 5 minutes (300,000 ms)
@@ -161,6 +166,38 @@ defmodule Hermit.Vpn.DnsDeviceResolver do
     GenServer.cast(__MODULE__, {:trigger_update, profile_id})
   end
 
+  @doc false
+  def candidate_sockets_for_endpoint(endpoint_id) do
+    import Ecto.Query
+
+    dns_socket = "/run/tailscaled.dns_#{endpoint_id}.socket"
+
+    inbound_profile_id =
+      try do
+        case Hermit.Repo.get(Hermit.Vpn.DnsEndpoint, endpoint_id) do
+          %Hermit.Vpn.DnsEndpoint{inbound_profile_id: inbound_id} when not is_nil(inbound_id) ->
+            inbound_id
+
+          _ ->
+            endpoint_id
+        end
+      rescue
+        _ -> endpoint_id
+      end
+
+    pair_sockets =
+      try do
+        Hermit.Repo.all(
+          from(p in Hermit.Vpn.VpnPair, where: p.inbound_profile_id == ^inbound_profile_id)
+        )
+        |> Enum.map(fn pair -> "/run/tailscaled.#{pair.pair_id}.socket" end)
+      rescue
+        _ -> []
+      end
+
+    [dns_socket | pair_sockets]
+  end
+
   defp perform_update(profile_id) do
     now = System.system_time(:second)
 
@@ -173,21 +210,7 @@ defmodule Hermit.Vpn.DnsDeviceResolver do
       ])
     else
       if tailscale_profile?(profile_id, now) do
-        dns_socket = "/run/tailscaled.dns_#{profile_id}.socket"
-
-        pair_sockets =
-          try do
-            import Ecto.Query
-
-            Hermit.Repo.all(
-              from(p in Hermit.Vpn.VpnPair, where: p.inbound_profile_id == ^profile_id)
-            )
-            |> Enum.map(fn pair -> "/run/tailscaled.#{pair.pair_id}.socket" end)
-          rescue
-            _ -> []
-          end
-
-        candidate_sockets = [dns_socket | pair_sockets]
+        candidate_sockets = candidate_sockets_for_endpoint(profile_id)
         # Always insert local mappings
         :ets.insert(@table, [
           {{profile_id, "127.0.0.1"}, "localhost", now}
